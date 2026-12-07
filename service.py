@@ -3216,6 +3216,184 @@ def resolve_image_action_and_credit(
 
 
 
+def _poll_myedit_image_task(
+    cl_task_id: str,
+    s_id_str: str,
+    raw_session_token: bytes,
+    aes_key: bytes,
+    ts_ms: int,
+    enc_key: Union[str, None],
+    enc_iv: Union[str, None],
+    headers: dict,
+    uploaded_reference_urls: list = None,
+    delay: int = 5,
+    max_attempts: int = 360,
+):
+    """Polls MyEdit TTI endpoint until Done, Failed, or Timeout."""
+    s_id_int = int(s_id_str)
+    uploaded_reference_urls = uploaded_reference_urls or []
+    dec_metadata = None
+    if enc_key and enc_iv:
+        dec_metadata = {
+            "aes_key": aes_key.hex(),
+            "enc_key": enc_key,
+            "enc_iv": enc_iv,
+            "ts_ms": ts_ms,
+        }
+
+    consecutive_net_errors = 0
+    for _ in range(max_attempts):
+        if _shutdown_event.is_set():
+            return {"status": "Interrupted", "reference_urls": uploaded_reference_urls}
+        time.sleep(delay)
+        req_ts_ms = int(time.time() * 1000)
+        enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms, s_id_int)
+        poll_url = f"{MYEDIT_TTI_URL}/{enc_token_hex}-{s_id_str}-{req_ts_ms}/{cl_task_id}"
+
+        try:
+            resp_poll = requests.get(poll_url, headers=headers, timeout=30)
+            resp_poll.raise_for_status()
+            consecutive_net_errors = 0
+        except requests.exceptions.HTTPError as http_err:
+            status_code = http_err.response.status_code if http_err.response is not None else 0
+            if status_code >= 500 and consecutive_net_errors < 5:
+                consecutive_net_errors += 1
+                continue
+            raise
+        except requests.exceptions.RequestException:
+            if consecutive_net_errors < 5:
+                consecutive_net_errors += 1
+                continue
+            raise
+
+        poll_json = resp_poll.json()
+        status = poll_json.get("status")
+
+        if status == "Done":
+            files = poll_json.get("files", [])
+            s3_files = [f.get("url", "") for f in files if f.get("url")]
+            return {
+                "status": "Done",
+                "files": s3_files,
+                "reference_urls": uploaded_reference_urls,
+                "decryption_metadata": dec_metadata if s3_files else None,
+            }
+
+        if status in ("Error", "Failed"):
+            poll_err_str = json.dumps(poll_json)
+            if "credit" in poll_err_str.lower() or "Forbidden" in poll_err_str:
+                raise CreditExhaustedError(f"Task failed due to credit limit: {poll_err_str}")
+            return {"status": "Failed", "error": poll_json, "reference_urls": uploaded_reference_urls}
+
+    return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
+
+
+def _poll_myedit_video_task(
+    cl_task_id: str,
+    s_id_str: str,
+    raw_session_token: bytes,
+    aes_key: bytes,
+    ts_ms: int,
+    enc_key: Union[str, None],
+    enc_iv: Union[str, None],
+    headers_init: dict,
+    uploaded_reference_urls: list = None,
+    delay: int = 5,
+    max_attempts: int = 360,
+):
+    """Polls MyEdit VGEN endpoint until Done, Failed, or Timeout."""
+    s_id_int = int(s_id_str)
+    uploaded_reference_urls = uploaded_reference_urls or []
+    dec_metadata = None
+    if enc_key and enc_iv:
+        dec_metadata = {
+            "aes_key": aes_key.hex(),
+            "enc_key": enc_key,
+            "enc_iv": enc_iv,
+            "ts_ms": ts_ms,
+        }
+
+    consecutive_net_errors = 0
+    for _ in range(max_attempts):
+        if _shutdown_event.is_set():
+            return {"status": "Interrupted", "reference_urls": uploaded_reference_urls}
+        time.sleep(delay)
+        req_ts_ms = int(time.time() * 1000)
+        enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms, s_id_int)
+        poll_url = f"{MYEDIT_VGEN_URL}/{enc_token_hex}-{s_id_str}-{req_ts_ms}/{cl_task_id}"
+
+        try:
+            resp_poll = requests.get(poll_url, headers=headers_init, timeout=30)
+            resp_poll.raise_for_status()
+            consecutive_net_errors = 0
+        except requests.exceptions.HTTPError as http_err:
+            status_code = http_err.response.status_code if http_err.response is not None else 0
+            if status_code >= 500 and consecutive_net_errors < 5:
+                consecutive_net_errors += 1
+                continue
+            raise
+        except requests.exceptions.RequestException:
+            if consecutive_net_errors < 5:
+                consecutive_net_errors += 1
+                continue
+            raise
+
+        poll_json = resp_poll.json()
+        status = poll_json.get("status")
+
+        if status == "Done":
+            files = poll_json.get("files", [])
+            s3_files = []
+            for idx, f in enumerate(files):
+                furl = f.get("url", "")
+                if furl:
+                    if "thumbnail" in furl.lower() and idx == 0:
+                        try:
+                            match = re.search(r'/Credit/(\d+)/', furl)
+                            if match:
+                                consume_task_id = match.group(1)
+                                req_ts_ms_consume = int(time.time() * 1000)
+                                enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms_consume, s_id_int)
+                                consume_url = f"https://myedit.online/info/consume/{enc_token_hex}-{s_id_str}-{req_ts_ms_consume}/tasks/files"
+                                files_form = {
+                                    "consume_task_id": (None, str(consume_task_id)),
+                                    "sync_status": (None, "1,2"),
+                                    "sort_by": (None, "created_time asc"),
+                                }
+                                resp_consume = requests.post(consume_url, files=files_form, headers=headers_init, timeout=30)
+                                resp_consume.raise_for_status()
+                                consume_json = resp_consume.json()
+                                result_files = consume_json.get("files", [])
+                                if result_files:
+                                    mp4_file = None
+                                    for rf in result_files:
+                                        rf_url = rf.get("url", "")
+                                        rf_name = rf.get("name", "")
+                                        if rf_name.lower().endswith(".mp4") or (".mp4" in rf_url.lower() and "thumbnail" not in rf_url.lower()):
+                                            mp4_file = rf
+                                            break
+                                    if not mp4_file:
+                                        mp4_file = result_files[0]
+                                    furl = mp4_file.get("url", furl)
+                        except Exception as e:
+                            print(f"[THUMBNAIL-FIX] Failed to fetch real video URL: {e}")
+                    s3_files.append(furl)
+            return {
+                "status": "Done",
+                "files": s3_files,
+                "reference_urls": uploaded_reference_urls,
+                "decryption_metadata": dec_metadata if s3_files else None,
+            }
+
+        if status in ("Error", "Failed"):
+            poll_err_str = json.dumps(poll_json)
+            if "credit" in poll_err_str.lower() or "Forbidden" in poll_err_str:
+                raise CreditExhaustedError(f"Task failed due to credit limit: {poll_err_str}")
+            return {"status": "Failed", "error": poll_json, "reference_urls": uploaded_reference_urls}
+
+    return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
+
+
 def generate_ai_image_service(
     member_token: str,
     user_prompt: str = "a majestic fantasy landscape, digital art, highly detailed 8k",
@@ -3228,6 +3406,7 @@ def generate_ai_image_service(
     output_format: str = "jpeg",
     filename_prefix: str = "",
     task_id: str = None,
+    save_external: bool = True,
 ):
     if model_key not in IMAGE_MODELS_CONFIG:
         raise ValueError(f"Unsupported model: {model_key}")
@@ -3451,53 +3630,41 @@ def generate_ai_image_service(
     polling = apply_json.get("polling", {})
     delay = polling.get("delay", 5)
 
-    max_attempts = 360
-    decrypted_files = []
-    for i in range(max_attempts):
-        time.sleep(delay)
-        req_ts_ms = int(time.time() * 1000)
-        enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms, s_id_int)
-        poll_url = f"{MYEDIT_TTI_URL}/{enc_token_hex}-{s_id_str}-{req_ts_ms}/{cl_task_id}"
+    enc_key = init_json.get("p_key")
+    enc_iv = init_json.get("p_iv")
 
-        resp_poll = requests.get(poll_url, headers=headers, timeout=30)
-        resp_poll.raise_for_status()
-        poll_json = resp_poll.json()
-        status = poll_json.get("status")
+    if task_id and save_external and cl_task_id:
+        db.update_task_external_data_atomic(
+            task_id,
+            cl_task_id,
+            {
+                "poll_mode": "image",
+                "member_token": member_token,
+                "s_id": s_id_str,
+                "raw_session_token": raw_session_token.hex(),
+                "aes_key": aes_key.hex(),
+                "ts_ms": ts_ms,
+                "dec_aes_key": aes_key.hex(),
+                "dec_enc_key": enc_key,
+                "dec_enc_iv": enc_iv,
+                "dec_ts_ms": ts_ms,
+                "delay": delay,
+            },
+        )
 
-        if status == "Done":
-            files = poll_json.get("files", [])
-            s3_files = []
-            dec_metadata = None
-            for idx, f in enumerate(files):
-                furl = f.get("url", "")
-                task_info = f.get("task", {})
-                # Her zaman ilk oturum anahtari (p_key) kullanilmalidir.
-                enc_key = init_json.get("p_key")
-                enc_iv = init_json.get("p_iv")
-
-                if furl:
-                    s3_files.append(furl)
-                    if enc_key and enc_iv and not dec_metadata:
-                        dec_metadata = {
-                            "aes_key": aes_key.hex(),
-                            "enc_key": enc_key,
-                            "enc_iv": enc_iv,
-                            "ts_ms": ts_ms
-                        }
-            return {
-                "status": "Done",
-                "files": s3_files,
-                "reference_urls": uploaded_reference_urls,
-                "decryption_metadata": dec_metadata
-            }
-
-        if status in ("Error", "Failed"):
-            poll_err_str = json.dumps(poll_json)
-            if "credit" in poll_err_str.lower() or "Forbidden" in poll_err_str:
-                raise CreditExhaustedError(f"Task failed due to credit limit: {poll_err_str}")
-            return {"status": "Failed", "error": poll_json, "reference_urls": uploaded_reference_urls}
-
-    return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
+    return _poll_myedit_image_task(
+        cl_task_id=cl_task_id,
+        s_id_str=s_id_str,
+        raw_session_token=raw_session_token,
+        aes_key=aes_key,
+        ts_ms=ts_ms,
+        enc_key=enc_key,
+        enc_iv=enc_iv,
+        headers=headers,
+        uploaded_reference_urls=uploaded_reference_urls,
+        delay=delay,
+        max_attempts=360,
+    )
 
 
 
@@ -3852,105 +4019,56 @@ def generate_ai_video_service(
     polling = apply_json.get("polling", {})
     delay = polling.get("delay", 5)
 
-    max_attempts = 360
-    decrypted_files = []
-    for i in range(max_attempts):
-        time.sleep(delay)
-        req_ts_ms = int(time.time() * 1000)
-        enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms, s_id_int)
-        poll_url = f"{MYEDIT_VGEN_URL}/{enc_token_hex}-{s_id_str}-{req_ts_ms}/{cl_task_id}"
+    enc_key = init_json.get("p_key")
+    enc_iv = init_json.get("p_iv")
 
-        resp_poll = requests.get(poll_url, headers=headers_init, timeout=30)
-        resp_poll.raise_for_status()
-        poll_json = resp_poll.json()
-        status = poll_json.get("status")
+    if task_id and cl_task_id:
+        db.update_task_external_data_atomic(
+            task_id,
+            cl_task_id,
+            {
+                "poll_mode": "video",
+                "member_token": member_token,
+                "referer_url": referer_url,
+                "s_id": s_id_str,
+                "raw_session_token": raw_session_token.hex(),
+                "aes_key": aes_key.hex(),
+                "ts_ms": ts_ms,
+                "dec_aes_key": aes_key.hex(),
+                "dec_enc_key": enc_key,
+                "dec_enc_iv": enc_iv,
+                "dec_ts_ms": ts_ms,
+                "delay": delay,
+            },
+        )
 
-        if status == "Done":
-            files = poll_json.get("files", [])
-            s3_files = []
-            dec_metadata = None
-            for idx, f in enumerate(files):
-                furl = f.get("url", "")
-                task_info = f.get("task", {})
-                # Her zaman ilk oturum anahtari (p_key) kullanilmalidir.
-                enc_key = init_json.get("p_key")
-                enc_iv = init_json.get("p_iv")
-
-                if furl:
-                    # If this is a thumbnail URL returned instead of the video, fetch the real mp4 URL
-                    if "thumbnail" in furl.lower() and idx == 0:
-                        try:
-                            import re
-                            match = re.search(r'/Credit/(\d+)/', furl)
-                            if match:
-                                consume_task_id = match.group(1)
-                                req_ts_ms_consume = int(time.time() * 1000)
-                                enc_token_hex = encrypt_myedit_aes_gcm_hex(aes_key, raw_session_token, req_ts_ms_consume, s_id_int)
-                                consume_url = f"https://myedit.online/info/consume/{enc_token_hex}-{s_id_str}-{req_ts_ms_consume}/tasks/files"
-                                
-                                files_form = {
-                                    "consume_task_id": (None, str(consume_task_id)),
-                                    "sync_status": (None, "1,2"),
-                                    "sort_by": (None, "created_time asc"),
-                                }
-                                
-                                resp_consume = requests.post(consume_url, files=files_form, headers=headers_init, timeout=30)
-                                resp_consume.raise_for_status()
-                                consume_json = resp_consume.json()
-                                
-                                result_files = consume_json.get("files", [])
-                                if result_files:
-                                    # Find the mp4 file in the consume files list
-                                    mp4_file = None
-                                    for rf in result_files:
-                                        rf_url = rf.get("url", "")
-                                        rf_name = rf.get("name", "")
-                                        if rf_name.lower().endswith(".mp4") or (".mp4" in rf_url.lower() and "thumbnail" not in rf_url.lower()):
-                                            mp4_file = rf
-                                            break
-                                    
-                                    if not mp4_file:
-                                        mp4_file = result_files[0]
-                                    
-                                    furl = mp4_file.get("url", furl)
-                                    rf_task = mp4_file.get("task", {})
-                                    # Her zaman ilk oturum anahtari kullanilmaya devam edilmelidir.
-                        except Exception as e:
-                            print(f"[THUMBNAIL-FIX] Failed to fetch real video URL: {e}")
-
-                    s3_files.append(furl)
-                    if enc_key and enc_iv and not dec_metadata:
-                        dec_metadata = {
-                            "aes_key": aes_key.hex(),
-                            "enc_key": enc_key,
-                            "enc_iv": enc_iv,
-                            "ts_ms": ts_ms
-                        }
-            cleanup_temp_images()
-            return {
-                "status": "Done",
-                "files": s3_files,
-                "reference_urls": uploaded_reference_urls,
-                "decryption_metadata": dec_metadata
-            }
-
-        if status in ("Error", "Failed"):
-            cleanup_temp_images()
-            poll_err_str = json.dumps(poll_json)
-            if "credit" in poll_err_str.lower() or "Forbidden" in poll_err_str:
-                raise CreditExhaustedError(f"Task failed due to credit limit: {poll_err_str}")
-            return {"status": "Failed", "error": poll_json, "reference_urls": uploaded_reference_urls}
-
-    cleanup_temp_images()
-    return {"status": "Timeout", "reference_urls": uploaded_reference_urls}
+    try:
+        return _poll_myedit_video_task(
+            cl_task_id=cl_task_id,
+            s_id_str=s_id_str,
+            raw_session_token=raw_session_token,
+            aes_key=aes_key,
+            ts_ms=ts_ms,
+            enc_key=enc_key,
+            enc_iv=enc_iv,
+            headers_init=headers_init,
+            uploaded_reference_urls=uploaded_reference_urls,
+            delay=delay,
+            max_attempts=360,
+        )
+    finally:
+        cleanup_temp_images()
 
 # ==============================================================================
 # ACCOUNT CACHE & REUSE SYSTEM (CONFIGURABLE)
 # ==============================================================================
 
 ACCOUNT_CONFIG = {
+    # Merkezi hesap açma bekleme adresi (boş veya None ise yerel akış çalışır):
+    "account_creation_busy_url": "https://tempcenter.onrender.com",
+
     # İki yeni hesap açılışı arasındaki minimum bekleme süresi (0 = bekleme yok):
-    "account_creation_interval_sec": 60,
+    "account_creation_interval_sec": 120,
 
     # İki görev gönderimi arasındaki minimum bekleme süresi (0 = bekleme yok):
     "task_interval_sec": 60,
@@ -4008,7 +4126,36 @@ def wait_for_error_rotation_delay(api_key_id):
         time.sleep(wait_sec)
 
 def wait_for_account_creation_interval(api_key_id):
-    """İki yeni hesap açılışı arasında en az account_creation_interval_sec bekleme sağlar (kilit dışı uyur)."""
+    """İki yeni hesap açılışı arasında bekleme sağlar.
+    Merkezi busy URL tanımlıysa biletli sıradan onay alır; boşsa veya yanıtta 'busy'
+    anahtarı yoksa hata vermeden yerel bekleme akışıyla devam eder.
+    """
+    busy_url = (ACCOUNT_CONFIG.get("account_creation_busy_url") or "").strip()
+    if busy_url:
+        ticket = secrets.token_hex(8)
+        while not _shutdown_event.is_set():
+            try:
+                resp = requests.post(busy_url, json={"ticket": ticket}, timeout=300)
+                data = resp.json()
+                if not isinstance(data, dict) or "busy" not in data:
+                    print("[ACCOUNT] Merkezi yanıtta 'busy' anahtarı bulunamadı, yerel akışa geçiliyor.")
+                    break
+                if not data["busy"]:
+                    print(f"[ACCOUNT] Merkezi onay alındı (ticket={ticket[:8]}). Hesap açılışına geçiliyor.")
+                    return
+                try:
+                    wait_sec = float(data.get("wait_sec", 10))
+                except (TypeError, ValueError):
+                    wait_sec = 10.0
+                sleep_sec = min(max(wait_sec, 1.0), 10.0)
+                pos = data.get("position")
+                pos_txt = f" | sıra={pos}" if pos is not None else ""
+                print(f"[ACCOUNT] Merkezi sunucu meşgul (ticket={ticket[:8]}{pos_txt}, kalan≈{wait_sec:.0f}s). {sleep_sec:.0f}s sonra tekrar sorulacak...")
+                _shutdown_event.wait(sleep_sec)
+            except Exception as e:
+                print(f"[ACCOUNT] Merkezi kontrol hatası ({e}), yerel akışa geçiliyor.")
+                break
+
     interval = ACCOUNT_CONFIG.get("account_creation_interval_sec", 0)
     if interval <= 0:
         return
@@ -4054,17 +4201,14 @@ def get_creation_lock(api_key_id):
 
 
 def mark_account_exhausted(api_key_id, email):
-    """Marks an account as used=1 (credits exhausted) in the database and removes it from active cache."""
+    """Tags an exhausted MyEdit account in DB without -1 quota drift and clears active cache."""
     record_error_rotation_time(api_key_id)
     with ACCOUNT_LOCK:
         if api_key_id in ACTIVE_ACCOUNTS and ACTIVE_ACCOUNTS[api_key_id].get("email") == email:
             del ACTIVE_ACCOUNTS[api_key_id]
     try:
-        if db.DB_TYPE == 'postgresql':
-            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = %s', (api_key_id, email))
-        else:
-            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email = ?', (api_key_id, email))
-        print(f"[ACCOUNT] Account {email} marked as used=1 (credits exhausted).")
+        db.mark_myedit_account_exhausted(api_key_id, email)
+        print(f"[ACCOUNT] Account {email} marked as exhausted.")
     except Exception as e:
         print(f"[ACCOUNT] Error marking account exhausted: {e}")
 
@@ -4115,8 +4259,8 @@ def create_myedit_account(api_key_id):
         except Exception as e:
             print(f"[!] Bonus collection failed: {e}")
 
-        # Add account to database (used = 0)
-        db.add_account(api_key_id, email, password)
+        # Save account via replace-unused-quota so quota never increases (+1/-1 bug fix)
+        db.replace_or_add_myedit_account(api_key_id, email, password)
         print(f"[+] Successfully registered and saved MyEdit account: {email}")
 
         return member_token, email
@@ -4129,7 +4273,7 @@ def create_myedit_account_wrapper(api_key_id):
     return create_myedit_account(api_key_id)
 
 def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
-    """Gets an active account from memory cache, existing DB account, or creates a new one.
+    """Gets an active account from memory cache, existing MyEdit DB account, or creates a new one.
     Ensures maximum speed by reusing the token until credits are exhausted.
     """
     # 1. Check memory cache if not force_new
@@ -4142,23 +4286,19 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
                 if member_token and email:
                     if task_id:
                         try:
-                            if db.DB_TYPE == 'postgresql':
-                                db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (email, task_id))
-                            else:
-                                db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (email, task_id))
+                            db.merge_task_token(task_id, {"myedit_email": email})
                         except Exception:
                             pass
                     return member_token, acc
 
-    # 2. Check if DB has the most recently created valid account (ORDER BY id DESC)
+    # 2. Check if DB has the most recently created valid MyEdit account (password='CyberLink123!')
     if not force_new:
         try:
-            query = 'SELECT email, password FROM accounts WHERE api_key_id = %s AND used = 0 ORDER BY id DESC LIMIT 1' if db.DB_TYPE == 'postgresql' else 'SELECT email, password FROM accounts WHERE api_key_id = ? AND used = 0 ORDER BY id DESC LIMIT 1'
-            db_acc = db._execute_query(query, (api_key_id,), fetch_one=True)
+            db_acc = db.get_latest_myedit_account(api_key_id)
             if db_acc and db_acc.get("email") and db_acc.get("password"):
                 email = db_acc["email"]
                 password = db_acc["password"]
-                print(f"[ACCOUNT] Found valid account in DB: {email}. Attempting login...")
+                print(f"[ACCOUNT] Found valid MyEdit account in DB: {email}. Attempting login...")
                 login_res = login(email, password)
                 if login_res.get("status") == "SUCCESS" and "info" in login_res:
                     member_token = login_res["info"].get("memberToken")
@@ -4173,23 +4313,13 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
                             ACTIVE_ACCOUNTS[api_key_id] = acc_data
                         if task_id:
                             try:
-                                if db.DB_TYPE == 'postgresql':
-                                    db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (email, task_id))
-                                else:
-                                    db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (email, task_id))
+                                db.merge_task_token(task_id, {"myedit_email": email})
                             except Exception:
                                 pass
                         return member_token, acc_data
                 else:
-                    print(f"[ACCOUNT] Login failed for DB account ({email}). Marking used=1...")
-                    record_error_rotation_time(api_key_id)
-                    try:
-                        if db.DB_TYPE == 'postgresql':
-                            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = %s', (api_key_id, email))
-                        else:
-                            db._execute_query('UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email = ?', (api_key_id, email))
-                    except Exception:
-                        pass
+                    print(f"[ACCOUNT] Login failed for DB MyEdit account ({email}). Marking exhausted...")
+                    mark_account_exhausted(api_key_id, email)
         except Exception as e:
             print(f"[ACCOUNT] Error retrieving DB account: {e}")
 
@@ -4211,10 +4341,7 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
             print(f"[ACCOUNT] Sırada bekleyen istek uyandı. Aktif hesap devralınıyor: {acc['email']}")
             if task_id:
                 try:
-                    if db.DB_TYPE == 'postgresql':
-                        db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (acc['email'], task_id))
-                    else:
-                        db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (acc['email'], task_id))
+                    db.merge_task_token(task_id, {"myedit_email": acc["email"]})
                 except Exception:
                     pass
             return acc["member_token"], acc
@@ -4244,10 +4371,7 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
                     ACTIVE_ACCOUNTS[api_key_id] = acc_data
                 if task_id:
                     try:
-                        if db.DB_TYPE == 'postgresql':
-                            db._execute_query('UPDATE tasks SET account_email = %s WHERE task_id = %s', (email, task_id))
-                        else:
-                            db._execute_query('UPDATE tasks SET account_email = ? WHERE task_id = ?', (email, task_id))
+                        db.merge_task_token(task_id, {"myedit_email": email})
                     except Exception:
                         pass
                 return member_token, acc_data
@@ -4259,115 +4383,184 @@ def get_or_create_active_account(api_key_id, task_id=None, force_new=False):
     return None, None
 
 
-def deduct_api_key_quota(api_key_id, task_id=None):
-    """Deducts 1 account/quota from the API key's available accounts upon successful task completion.
-    Prioritizes accounts other than the currently active working account so the active account remains intact in DB.
-    Even if the active account's DB row is consumed, its in-memory session (ACTIVE_ACCOUNTS) stays fully operational.
+def deduct_api_key_quota(api_key_id, task_id=None, amount=1):
+    """Deducts `amount` (default 1) accounts/quotas from the API key's available accounts.
+
+    Uses FOR UPDATE SKIP LOCKED (PostgreSQL) and prioritizes non-MyEdit quota rows
+    (oldest first) so the active ~334-credit MyEdit account stays intact in DB.
+    Records ALL deducted emails in tasks.token['consumed_emails'] atomically.
     """
     try:
-        active_acc = ACTIVE_ACCOUNTS.get(api_key_id)
-        active_email = active_acc.get("email") if active_acc else None
+        if amount is None or amount <= 0:
+            amount = 1
 
-        conn = db.get_connection()
-        cursor = conn.cursor()
-        consumed_email = None
+        with ACCOUNT_LOCK:
+            active_acc = ACTIVE_ACCOUNTS.get(api_key_id)
+            active_email = active_acc.get("email") if active_acc else None
 
-        if db.DB_TYPE == 'postgresql':
-            # 1. Önce aktif çalışan hesap DIŞINDAKİ boş bir hesabı düş
-            if active_email:
-                cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s LIMIT 1',
-                    (api_key_id, active_email)
-                )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
-            
-            # 2. Eğer başka hesap yoksa (sadece aktif hesap kalmışsa) onu düş
-            if not consumed_email:
-                cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 LIMIT 1',
-                    (api_key_id,)
-                )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+        consumed_emails = []
+        with (db.db_lock if db.DB_TYPE != 'postgresql' else __import__('contextlib').nullcontext()):
+            conn = db.get_connection()
+            try:
+                if db.DB_TYPE == 'postgresql':
+                    cursor = conn.cursor()
 
-            if consumed_email:
-                cursor.execute(
-                    'UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = %s',
-                    (api_key_id, consumed_email)
-                )
-                if task_id:
-                    cursor.execute(
-                        'UPDATE tasks SET account_email = %s WHERE task_id = %s',
-                        (consumed_email, task_id)
-                    )
-                conn.commit()
-                print(f"[QUOTA] Successfully deducted 1 quota ({consumed_email}) for task {task_id}.")
-        else:
-            # SQLite versiyonu
-            if active_email:
-                cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND email != ? LIMIT 1',
-                    (api_key_id, active_email)
-                )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                    if active_email:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s AND password NOT IN (%s, %s) ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                            (api_key_id, active_email, 'CyberLink123!', 'CyberLink123!_used', amount)
+                        )
+                    else:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND password NOT IN (%s, %s) ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                            (api_key_id, 'CyberLink123!', 'CyberLink123!_used', amount)
+                        )
+                    for row in cursor.fetchall():
+                        email_val = row['email'] if isinstance(row, dict) else row[0]
+                        if email_val not in consumed_emails:
+                            consumed_emails.append(email_val)
 
-            if not consumed_email:
-                cursor.execute(
-                    'SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 LIMIT 1',
-                    (api_key_id,)
-                )
-                row = cursor.fetchone()
-                if row:
-                    consumed_email = row['email'] if isinstance(row, dict) else row[0]
+                    remaining_needed = amount - len(consumed_emails)
+                    if remaining_needed > 0 and active_email:
+                        if consumed_emails:
+                            cursor.execute(
+                                "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s AND NOT (email = ANY(%s)) ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                                (api_key_id, active_email, consumed_emails, remaining_needed)
+                            )
+                        else:
+                            cursor.execute(
+                                "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND email != %s ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                                (api_key_id, active_email, remaining_needed)
+                            )
+                        for row in cursor.fetchall():
+                            email_val = row['email'] if isinstance(row, dict) else row[0]
+                            if email_val not in consumed_emails:
+                                consumed_emails.append(email_val)
 
-            if consumed_email:
-                cursor.execute(
-                    'UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email = ?',
-                    (api_key_id, consumed_email)
-                )
-                if task_id:
-                    cursor.execute(
-                        'UPDATE tasks SET account_email = ? WHERE task_id = ?',
-                        (consumed_email, task_id)
-                    )
-                conn.commit()
-                print(f"[QUOTA] Successfully deducted 1 quota ({consumed_email}) for task {task_id}.")
-        conn.close()
-        return consumed_email
+                    remaining_needed = amount - len(consumed_emails)
+                    if remaining_needed > 0:
+                        if consumed_emails:
+                            cursor.execute(
+                                "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 AND NOT (email = ANY(%s)) ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                                (api_key_id, consumed_emails, remaining_needed)
+                            )
+                        else:
+                            cursor.execute(
+                                "SELECT email FROM accounts WHERE api_key_id = %s AND used = 0 ORDER BY id ASC LIMIT %s FOR UPDATE SKIP LOCKED",
+                                (api_key_id, remaining_needed)
+                            )
+                        for row in cursor.fetchall():
+                            email_val = row['email'] if isinstance(row, dict) else row[0]
+                            if email_val not in consumed_emails:
+                                consumed_emails.append(email_val)
+
+                    if consumed_emails:
+                        cursor.execute(
+                            'UPDATE accounts SET used = 1 WHERE api_key_id = %s AND email = ANY(%s)',
+                            (api_key_id, consumed_emails)
+                        )
+                        if task_id:
+                            cursor.execute('SELECT token FROM tasks WHERE task_id = %s FOR UPDATE', (task_id,))
+                            trow = cursor.fetchone()
+                            raw_tok = trow['token'] if isinstance(trow, dict) else (trow[0] if trow else None)
+                            tok_dict = db._parse_token_json(raw_tok)
+                            tok_dict['consumed_emails'] = consumed_emails
+                            tok_dict['refunded'] = False
+                            cursor.execute(
+                                'UPDATE tasks SET account_email = %s, token = %s WHERE task_id = %s',
+                                (consumed_emails[0], json.dumps(tok_dict), task_id)
+                            )
+                        conn.commit()
+                        print(f"[QUOTA] Successfully deducted {len(consumed_emails)} quota units (requested {amount}) for task {task_id}.")
+                else:
+                    cursor = conn.cursor()
+                    if active_email:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND email != ? AND password NOT IN (?, ?) ORDER BY id ASC LIMIT ?",
+                            (api_key_id, active_email, 'CyberLink123!', 'CyberLink123!_used', amount)
+                        )
+                    else:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND password NOT IN (?, ?) ORDER BY id ASC LIMIT ?",
+                            (api_key_id, 'CyberLink123!', 'CyberLink123!_used', amount)
+                        )
+                    for row in cursor.fetchall():
+                        email_val = row['email'] if isinstance(row, dict) else row[0]
+                        if email_val not in consumed_emails:
+                            consumed_emails.append(email_val)
+
+                    remaining_needed = amount - len(consumed_emails)
+                    if remaining_needed > 0 and active_email:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 AND email != ? ORDER BY id ASC LIMIT ?",
+                            (api_key_id, active_email, remaining_needed + len(consumed_emails))
+                        )
+                        for row in cursor.fetchall():
+                            email_val = row['email'] if isinstance(row, dict) else row[0]
+                            if email_val not in consumed_emails:
+                                consumed_emails.append(email_val)
+                                if len(consumed_emails) >= amount:
+                                    break
+
+                    remaining_needed = amount - len(consumed_emails)
+                    if remaining_needed > 0:
+                        cursor.execute(
+                            "SELECT email FROM accounts WHERE api_key_id = ? AND used = 0 ORDER BY id ASC LIMIT ?",
+                            (api_key_id, amount + len(consumed_emails))
+                        )
+                        for row in cursor.fetchall():
+                            email_val = row['email'] if isinstance(row, dict) else row[0]
+                            if email_val not in consumed_emails:
+                                consumed_emails.append(email_val)
+                                if len(consumed_emails) >= amount:
+                                    break
+
+                    if consumed_emails:
+                        placeholders = ','.join(['?'] * len(consumed_emails))
+                        cursor.execute(
+                            f'UPDATE accounts SET used = 1 WHERE api_key_id = ? AND email IN ({placeholders})',
+                            [api_key_id] + consumed_emails
+                        )
+                        if task_id:
+                            cursor.execute('SELECT token FROM tasks WHERE task_id = ?', (task_id,))
+                            trow = cursor.fetchone()
+                            raw_tok = trow['token'] if trow else None
+                            tok_dict = db._parse_token_json(raw_tok)
+                            tok_dict['consumed_emails'] = consumed_emails
+                            tok_dict['refunded'] = False
+                            cursor.execute(
+                                'UPDATE tasks SET account_email = ?, token = ? WHERE task_id = ?',
+                                (consumed_emails[0], json.dumps(tok_dict), task_id)
+                            )
+                        conn.commit()
+                        print(f"[QUOTA] Successfully deducted {len(consumed_emails)} quota units (requested {amount}) for task {task_id}.")
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                conn.close()
+        return consumed_emails
     except Exception as e:
         print(f"[QUOTA] Error deducting quota: {e}")
         return None
 
 def refund_api_key_quota(api_key_id, consumed_emails, task_id=None):
-    """Refunds previously deducted accounts/quotas back to used = 0 upon task failure/error.
-    Ensures that if a task fails, quota is immediately restored.
-    """
-    if not consumed_emails:
+    """Atomically refunds all previously deducted accounts/quotas back to used = 0 upon failure."""
+    if not consumed_emails and not task_id:
         return
     if isinstance(consumed_emails, str):
         consumed_emails = [consumed_emails]
     try:
-        conn = db.get_connection()
-        cursor = conn.cursor()
-        if db.DB_TYPE == 'postgresql':
-            cursor.execute(
-                'UPDATE accounts SET used = 0 WHERE api_key_id = %s AND email = ANY(%s)',
-                (api_key_id, list(consumed_emails))
-            )
-        else:
-            placeholders = ','.join(['?'] * len(consumed_emails))
-            cursor.execute(
-                f'UPDATE accounts SET used = 0 WHERE api_key_id = ? AND email IN ({placeholders})',
-                [api_key_id] + list(consumed_emails)
-            )
-        conn.commit()
-        conn.close()
-        print(f"[QUOTA] Successfully refunded {len(consumed_emails)} quota units for task {task_id}.")
+        refunded_count = db.refund_task_quota_atomic(
+            api_key_id,
+            task_id=task_id,
+            fallback_emails=consumed_emails,
+        )
+        if refunded_count:
+            print(f"[QUOTA] Successfully refunded {refunded_count} quota units for task {task_id}.")
     except Exception as e:
         print(f"[QUOTA] Error refunding quota for task {task_id}: {e}")
 
@@ -4445,14 +4638,10 @@ def process_image_task(task_id, params, api_key_id):
                 claim_task_bonus(member_token, feature_id)
                 check_task_bonus(member_token, feature_id)
 
-                token_data = json.dumps({
+                db.merge_task_token(task_id, {
                     "member_token": member_token,
-                    "reference_images": params.get('reference_images', []),
-                    "reference_videos": params.get('reference_videos', []),
-                    "start_frame": params.get('start_frame'),
-                    "end_frame": params.get('end_frame')
+                    "myedit_email": account["email"],
                 })
-                db.update_task_token(task_id, token_data)
 
                 # Görevler arası bekleme kuralı
                 wait_for_task_interval(api_key_id)
@@ -4510,15 +4699,15 @@ def process_image_task(task_id, params, api_key_id):
             db.add_task_log(task_id, format_error_code(last_error))
             return
 
+        if result.get("status") == "Interrupted":
+            print(f"[SHUTDOWN] Image task {task_id} interrupted during polling; leaving for startup resume.")
+            return
+
         if result.get("status") == "Done":
             completed_files = result.get("files", [])
             dec_metadata = result.get("decryption_metadata")
             token_data_dict = {
                 "member_token": current_token,
-                "reference_images": params.get('reference_images', []),
-                "reference_videos": params.get('reference_videos', []),
-                "start_frame": params.get('start_frame'),
-                "end_frame": params.get('end_frame')
             }
             if dec_metadata:
                 token_data_dict.update({
@@ -4527,7 +4716,7 @@ def process_image_task(task_id, params, api_key_id):
                     "dec_enc_iv": dec_metadata.get("enc_iv"),
                     "dec_ts_ms": dec_metadata.get("ts_ms")
                 })
-            db.update_task_token(task_id, json.dumps(token_data_dict))
+            db.merge_task_token(task_id, token_data_dict)
 
             if completed_files:
                 db.update_task_status(task_id, 'completed', completed_files[0])
@@ -4649,14 +4838,10 @@ def process_video_task(task_id, params, api_key_id):
                 claim_task_bonus(member_token, feature_id=input_mode)
                 check_task_bonus(member_token, feature_id=input_mode)
 
-                token_data = json.dumps({
+                db.merge_task_token(task_id, {
                     "member_token": member_token,
-                    "reference_images": params.get('reference_images', []),
-                    "reference_videos": params.get('reference_videos', []),
-                    "start_frame": params.get('start_frame'),
-                    "end_frame": params.get('end_frame')
+                    "myedit_email": account["email"],
                 })
-                db.update_task_token(task_id, token_data)
 
                 # Görevler arası bekleme kuralı
                 wait_for_task_interval(api_key_id)
@@ -4720,16 +4905,16 @@ def process_video_task(task_id, params, api_key_id):
             db.add_task_log(task_id, format_error_code(last_error))
             return
 
+        if result.get("status") == "Interrupted":
+            print(f"[SHUTDOWN] Video task {task_id} interrupted during polling; leaving for startup resume.")
+            return
+
         if result.get("status") == "Done":
             completed_files = result.get("files", [])
             video_file = next((f for f in completed_files if ".mp4" in f.lower() and "thumbnail" not in f.lower()), None)
             dec_metadata = result.get("decryption_metadata")
             token_data_dict = {
                 "member_token": current_token,
-                "reference_images": params.get('reference_images', []),
-                "reference_videos": params.get('reference_videos', []),
-                "start_frame": params.get('start_frame'),
-                "end_frame": params.get('end_frame')
             }
             if dec_metadata:
                 token_data_dict.update({
@@ -4738,7 +4923,7 @@ def process_video_task(task_id, params, api_key_id):
                     "dec_enc_iv": dec_metadata.get("enc_iv"),
                     "dec_ts_ms": dec_metadata.get("ts_ms")
                 })
-            db.update_task_token(task_id, json.dumps(token_data_dict))
+            db.merge_task_token(task_id, token_data_dict)
 
             if video_file:
                 db.update_task_status(task_id, 'completed', video_file)
@@ -5078,30 +5263,138 @@ def proxy_request(url, range_header=None):
 
 # --- Recovery Logic ---
 
+def _resume_single_task(task_row):
+    """Resumes polling for a task that was already submitted to MyEdit before restart/crash."""
+    task_id = task_row.get('task_id')
+    api_key_id = task_row.get('api_key_id')
+    cl_task_id = task_row.get('external_task_id')
+    mode = task_row.get('mode')
+    token_dict = db._parse_token_json(task_row.get('token'))
+    consumed_emails = token_dict.get('consumed_emails')
+    if not isinstance(consumed_emails, list) or not consumed_emails:
+        fallback_email = task_row.get('account_email')
+        consumed_emails = [fallback_email] if (fallback_email and fallback_email != token_dict.get('myedit_email')) else []
+
+    s_id_str = token_dict.get('s_id')
+    raw_session_hex = token_dict.get('raw_session_token')
+    aes_key_hex = token_dict.get('aes_key') or token_dict.get('dec_aes_key')
+    ts_ms = token_dict.get('ts_ms') or token_dict.get('dec_ts_ms')
+    enc_key = token_dict.get('dec_enc_key')
+    enc_iv = token_dict.get('dec_enc_iv')
+    delay = int(token_dict.get('delay') or 5)
+    poll_mode = token_dict.get('poll_mode') or mode
+
+    if not (cl_task_id and s_id_str and raw_session_hex and aes_key_hex and ts_ms):
+        print(f"[RECOVERY] Task {task_id}: missing polling session metadata; refunding quota and marking failed.")
+        refund_api_key_quota(api_key_id, consumed_emails, task_id)
+        db.update_task_status(task_id, 'failed')
+        db.add_task_log(task_id, "500")
+        return
+
+    try:
+        raw_session_token = bytes.fromhex(raw_session_hex)
+        aes_key = bytes.fromhex(aes_key_hex)
+        ts_ms = int(ts_ms)
+    except Exception as e:
+        print(f"[RECOVERY] Task {task_id}: invalid session hex/ts ({e}); refunding quota and marking failed.")
+        refund_api_key_quota(api_key_id, consumed_emails, task_id)
+        db.update_task_status(task_id, 'failed')
+        db.add_task_log(task_id, "500")
+        return
+
+    db.update_task_status(task_id, 'running')
+    print(f"[RECOVERY] Resuming {poll_mode} polling for task {task_id} (external_id={cl_task_id})...")
+
+    try:
+        if poll_mode == 'video':
+            referer_url = token_dict.get('referer_url') or "https://myedit.online/en/video-editor/text-to-video/edit"
+            headers_init = {
+                "User-Agent": HEADERS["User-Agent"],
+                "Origin": "https://myedit.online",
+                "Referer": referer_url,
+            }
+            result = _poll_myedit_video_task(
+                cl_task_id=cl_task_id,
+                s_id_str=str(s_id_str),
+                raw_session_token=raw_session_token,
+                aes_key=aes_key,
+                ts_ms=ts_ms,
+                enc_key=enc_key,
+                enc_iv=enc_iv,
+                headers_init=headers_init,
+                delay=delay,
+                max_attempts=360,
+            )
+        else:
+            headers = {
+                "User-Agent": HEADERS["User-Agent"],
+                "Origin": "https://myedit.online",
+                "Referer": "https://myedit.online/en/photo-editor/ai-image-generator/edit",
+            }
+            result = _poll_myedit_image_task(
+                cl_task_id=cl_task_id,
+                s_id_str=str(s_id_str),
+                raw_session_token=raw_session_token,
+                aes_key=aes_key,
+                ts_ms=ts_ms,
+                enc_key=enc_key,
+                enc_iv=enc_iv,
+                headers=headers,
+                delay=delay,
+                max_attempts=360,
+            )
+
+        if result.get("status") == "Interrupted":
+            print(f"[RECOVERY] Task {task_id} interrupted again; leaving for next restart.")
+            return
+
+        if result.get("status") == "Done":
+            completed_files = result.get("files", [])
+            if poll_mode == 'video':
+                video_file = next((f for f in completed_files if ".mp4" in f.lower() and "thumbnail" not in f.lower()), None)
+                chosen = video_file or (completed_files[0] if completed_files else None)
+            else:
+                chosen = completed_files[0] if completed_files else None
+
+            if chosen:
+                db.update_task_status(task_id, 'completed', chosen)
+                print(f"[RECOVERY] Task {task_id} completed successfully after resume.")
+            else:
+                refund_api_key_quota(api_key_id, consumed_emails, task_id)
+                db.update_task_status(task_id, 'failed')
+                db.add_task_log(task_id, "500")
+        elif result.get("status") == "Timeout":
+            refund_api_key_quota(api_key_id, consumed_emails, task_id)
+            db.update_task_status(task_id, 'timeout')
+            db.add_task_log(task_id, "504")
+        else:
+            refund_api_key_quota(api_key_id, consumed_emails, task_id)
+            db.update_task_status(task_id, 'failed')
+            db.add_task_log(task_id, format_error_code(result.get('error')))
+    except Exception as e:
+        print(f"[RECOVERY] Task {task_id} resume polling error: {e}")
+        refund_api_key_quota(api_key_id, consumed_emails, task_id)
+        db.update_task_status(task_id, 'failed')
+        db.add_task_log(task_id, format_error_code(e))
+
+
 def resume_incomplete_tasks():
     print("=" * 50)
     print("[STARTUP] Starting crash recovery for MyEdit service...")
     try:
         recovery_result = db.recover_stale_tasks()
         if recovery_result['failed_count'] > 0:
-            print(f"[STARTUP] Marked {recovery_result['failed_count']} tasks as failed (never logged in)")
+            print(f"[STARTUP] Marked {recovery_result['failed_count']} unsubmitted tasks as failed and refunded their quotas")
     except Exception as e:
         print(f"[STARTUP] Error during stale task recovery: {e}")
-        recovery_result = {'needs_check': []}
-
-    needs_check = recovery_result.get('needs_check', [])
-    for t in needs_check:
-        db.update_task_status(t['task_id'], 'failed')
-        if t.get('account_email') and t.get('api_key_id'):
-            db.release_account(t['api_key_id'], t['account_email'])
 
     try:
         tasks = db.get_incomplete_tasks()
+        if tasks:
+            print(f"[STARTUP] Resuming {len(tasks)} submitted task(s) in background...")
         for t in tasks:
-            db.update_task_status(t['task_id'], 'failed')
-            if t.get('account_email') and t.get('api_key_id'):
-                db.release_account(t['api_key_id'], t['account_email'])
+            threading.Thread(target=_resume_single_task, args=(t,), daemon=True).start()
     except Exception as e:
         print(f"[STARTUP] Error during task resume: {e}")
-    print("[STARTUP] Crash recovery complete.")
+    print("[STARTUP] Crash recovery initialized.")
     print("=" * 50)
