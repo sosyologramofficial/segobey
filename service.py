@@ -4065,10 +4065,10 @@ def generate_ai_video_service(
 
 ACCOUNT_CONFIG = {
     # Merkezi hesap açma bekleme adresi (boş veya None ise yerel akış çalışır):
-    "account_creation_busy_url": "https://tempcenter.onrender.com",
+    "account_creation_busy_url": "",
 
     # İki yeni hesap açılışı arasındaki minimum bekleme süresi (0 = bekleme yok):
-    "account_creation_interval_sec": 200,
+    "account_creation_interval_sec": 60,
 
     # İki görev gönderimi arasındaki minimum bekleme süresi (0 = bekleme yok):
     "task_interval_sec": 60,
@@ -4077,10 +4077,10 @@ ACCOUNT_CONFIG = {
     "max_create_retries": 3,
 
     # Başarısız hesap açma denemeleri arasındaki bekleme süresi (0 = bekleme yok):
-    "create_retry_delay_sec": 200,
+    "create_retry_delay_sec": 60,
 
     # Hata durumlarında YENİ HESAP AÇMAYA geçmeden önceki bekleme süresi (0 = bekleme yok):
-    "error_rotation_delay_sec": 200,
+    "error_rotation_delay_sec": 60,
 }
 
 ACTIVE_ACCOUNTS = {} # {api_key_id: {"email": email, "password": password, "member_token": token, "timestamp": time.time()}}
